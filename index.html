@@ -1,0 +1,418 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+    <meta charset="UTF-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1.0">
+    <title>Interactive 3D Particle System</title>
+    <style>
+        body { margin: 0; overflow: hidden; background-color: #050505; font-family: 'Segoe UI', sans-serif; }
+        canvas { display: block; }
+        
+        /* UI Panel Styling */
+        #ui-panel {
+            position: absolute;
+            top: 20px;
+            left: 20px;
+            background: rgba(20, 20, 30, 0.8);
+            backdrop-filter: blur(10px);
+            padding: 20px;
+            border-radius: 12px;
+            border: 1px solid rgba(255, 255, 255, 0.1);
+            color: white;
+            width: 220px;
+            z-index: 10;
+            box-shadow: 0 4px 30px rgba(0, 0, 0, 0.5);
+            transition: opacity 0.3s;
+        }
+
+        h2 { margin: 0 0 15px 0; font-size: 16px; font-weight: 600; text-transform: uppercase; letter-spacing: 1px; color: #aaa; }
+
+        .control-group { margin-bottom: 20px; }
+        
+        label { display: block; margin-bottom: 8px; font-size: 12px; color: #888; }
+
+        /* Shape Buttons */
+        .shape-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 8px; }
+        button {
+            background: rgba(255, 255, 255, 0.1);
+            border: none;
+            color: white;
+            padding: 8px;
+            border-radius: 6px;
+            cursor: pointer;
+            font-size: 12px;
+            transition: all 0.2s ease;
+        }
+        button:hover { background: rgba(255, 255, 255, 0.2); }
+        button.active { background: #4f6ef7; box-shadow: 0 0 10px rgba(79, 110, 247, 0.5); }
+
+        /* Color Input */
+        input[type="color"] {
+            width: 100%;
+            height: 35px;
+            border: none;
+            border-radius: 6px;
+            cursor: pointer;
+            background: transparent;
+        }
+
+        /* Status & Video Preview */
+        #status { font-size: 11px; color: #4f6ef7; margin-top: 10px; }
+        #webcam-preview {
+            position: absolute;
+            bottom: 20px;
+            right: 20px;
+            width: 160px;
+            height: 120px;
+            border-radius: 8px;
+            transform: scaleX(-1); /* Mirror effect */
+            opacity: 0.5;
+            border: 1px solid rgba(255,255,255,0.2);
+            z-index: 5;
+        }
+    </style>
+    
+    <script src="https://cdnjs.cloudflare.com/ajax/libs/three.js/r128/three.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/camera_utils/camera_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/control_utils/control_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/drawing_utils/drawing_utils.js" crossorigin="anonymous"></script>
+    <script src="https://cdn.jsdelivr.net/npm/@mediapipe/hands/hands.js" crossorigin="anonymous"></script>
+</head>
+<body>
+
+    <div id="ui-panel">
+        <h2>Particle Control</h2>
+        
+        <div class="control-group">
+            <label>Select Shape</label>
+            <div class="shape-grid">
+                <button onclick="setShape('heart')" class="active" id="btn-heart">Heart</button>
+                <button onclick="setShape('flower')" id="btn-flower">Flower</button>
+                <button onclick="setShape('saturn')" id="btn-saturn">Saturn</button>
+                <button onclick="setShape('buddha')" id="btn-buddha">Meditate</button>
+                <button onclick="setShape('fireworks')" id="btn-fireworks" style="grid-column: span 2;">Fireworks</button>
+            </div>
+        </div>
+
+        <div class="control-group">
+            <label>Particle Color</label>
+            <input type="color" id="colorPicker" value="#ff0055">
+        </div>
+
+        <div id="status">Waiting for camera...</div>
+    </div>
+
+    <video id="input_video" style="display:none"></video>
+    <canvas id="webcam-preview"></canvas>
+
+    <script>
+        // --- CONFIGURATION ---
+        const PARTICLE_COUNT = 15000;
+        const SCENE_SIZE = 100;
+        let currentShape = 'heart';
+        let targetColor = new THREE.Color(0xff0055);
+        
+        // --- THREE.JS SETUP ---
+        const scene = new THREE.Scene();
+        // Add subtle fog for depth
+        scene.fog = new THREE.FogExp2(0x050505, 0.002);
+
+        const camera = new THREE.PerspectiveCamera(75, window.innerWidth / window.innerHeight, 0.1, 1000);
+        camera.position.z = 50;
+
+        const renderer = new THREE.WebGLRenderer({ antialias: true, alpha: true });
+        renderer.setSize(window.innerWidth, window.innerHeight);
+        renderer.setPixelRatio(window.devicePixelRatio);
+        document.body.appendChild(renderer.domElement);
+
+        // --- PARTICLE SYSTEM ---
+        const geometry = new THREE.BufferGeometry();
+        const initialPositions = new Float32Array(PARTICLE_COUNT * 3);
+        
+        // We store "target" positions to interpolate towards shapes
+        const targetPositions = new Float32Array(PARTICLE_COUNT * 3);
+        
+        // Initialize random positions
+        for (let i = 0; i < PARTICLE_COUNT * 3; i++) {
+            initialPositions[i] = (Math.random() - 0.5) * 100;
+            targetPositions[i] = initialPositions[i];
+        }
+
+        geometry.setAttribute('position', new THREE.BufferAttribute(initialPositions, 3));
+
+        // Create a custom texture for the particle (soft glow)
+        const sprite = new THREE.TextureLoader().load('https://threejs.org/examples/textures/sprites/disc.png');
+
+        const material = new THREE.PointsMaterial({
+            color: targetColor,
+            size: 0.8,
+            map: sprite,
+            transparent: true,
+            opacity: 0.8,
+            blending: THREE.AdditiveBlending,
+            depthWrite: false
+        });
+
+        const particles = new THREE.Points(geometry, material);
+        scene.add(particles);
+
+        // --- SHAPE GENERATORS (Math Functions) ---
+        
+        function getPointOnHeart(t) {
+            // Heart formula
+            let x = 16 * Math.pow(Math.sin(t), 3);
+            let y = 13 * Math.cos(t) - 5 * Math.cos(2*t) - 2 * Math.cos(3*t) - Math.cos(4*t);
+            return { x: x, y: y };
+        }
+
+        function generateShape(type) {
+            const positions = [];
+            const scale = 1.5;
+
+            for (let i = 0; i < PARTICLE_COUNT; i++) {
+                let x, y, z;
+                
+                if (type === 'heart') {
+                    // 3D Heart approximation
+                    const range = Math.PI * 2; // 0 to 2PI
+                    const t = Math.random() * range;
+                    const d = Math.random() * range; // dispersion
+                    
+                    const p = getPointOnHeart(t);
+                    
+                    // Extrude slightly in Z to give volume
+                    z = (Math.random() - 0.5) * 10; 
+                    x = p.x * scale + (Math.random()-0.5); 
+                    y = p.y * scale + (Math.random()-0.5);
+                } 
+                else if (type === 'flower') {
+                    // Rose/Flower parametric
+                    const k = 5; // petals
+                    const theta = Math.random() * Math.PI * 2;
+                    const r = Math.sin(k * theta) * 10 + 15; // radius varies
+                    const phi = (Math.random() - 0.5) * 2; // height variance
+                    
+                    x = r * Math.cos(theta);
+                    y = r * Math.sin(theta);
+                    z = (Math.sin(r/5) * 10) + (Math.random()-0.5)*2;
+                }
+                else if (type === 'saturn') {
+                    // Planet + Ring
+                    const isRing = Math.random() > 0.4;
+                    if (isRing) {
+                        const theta = Math.random() * Math.PI * 2;
+                        const r = 25 + Math.random() * 15;
+                        x = r * Math.cos(theta);
+                        z = r * Math.sin(theta);
+                        y = (Math.random() - 0.5) * 2; // Flat ring
+                    } else {
+                        // Planet body
+                        const theta = Math.random() * Math.PI * 2;
+                        const phi = Math.acos(2 * Math.random() - 1);
+                        const r = 15;
+                        x = r * Math.sin(phi) * Math.cos(theta);
+                        y = r * Math.sin(phi) * Math.sin(theta);
+                        z = r * Math.cos(phi);
+                    }
+                }
+                else if (type === 'buddha') {
+                    // Meditating shape proxy (Stacked Spheres + Base)
+                    const segment = Math.random();
+                    if (segment < 0.3) {
+                        // Base (Legs) - Ellipsoid
+                        const theta = Math.random() * Math.PI * 2;
+                        const r = 15 * Math.random();
+                        x = r * Math.cos(theta) * 1.5; // wider
+                        y = -10 + (Math.random() * 5);
+                        z = r * Math.sin(theta);
+                    } else if (segment < 0.7) {
+                        // Torso - Cylinder/Sphere
+                        const theta = Math.random() * Math.PI * 2;
+                        const r = 8 * Math.random();
+                        y = -5 + (Math.random() * 12);
+                        x = r * Math.cos(theta);
+                        z = r * Math.sin(theta);
+                    } else {
+                        // Head
+                        const theta = Math.random() * Math.PI * 2;
+                        const phi = Math.acos(2 * Math.random() - 1);
+                        const r = 4.5;
+                        x = r * Math.sin(phi) * Math.cos(theta);
+                        y = 10 + r * Math.sin(phi) * Math.sin(theta);
+                        z = r * Math.cos(phi);
+                    }
+                }
+                else if (type === 'fireworks') {
+                    // Explosion sphere
+                    const theta = Math.random() * Math.PI * 2;
+                    const phi = Math.acos(2 * Math.random() - 1);
+                    const r = 40 * Math.cbrt(Math.random()); // Uniform distribution inside sphere
+                    x = r * Math.sin(phi) * Math.cos(theta);
+                    y = r * Math.sin(phi) * Math.sin(theta);
+                    z = r * Math.cos(phi);
+                }
+
+                targetPositions[i * 3] = x;
+                targetPositions[i * 3 + 1] = y;
+                targetPositions[i * 3 + 2] = z;
+            }
+        }
+
+        // Initial Generation
+        generateShape(currentShape);
+
+        // --- INTERACTION LOGIC ---
+
+        function setShape(shape) {
+            currentShape = shape;
+            generateShape(shape);
+            
+            // Update UI buttons
+            document.querySelectorAll('.shape-grid button').forEach(btn => btn.classList.remove('active'));
+            document.getElementById(`btn-${shape}`).classList.add('active');
+        }
+
+        document.getElementById('colorPicker').addEventListener('input', (e) => {
+            targetColor.set(e.target.value);
+            material.color.set(targetColor);
+        });
+
+        // --- MEDIAPIPE HAND TRACKING ---
+        
+        const videoElement = document.getElementById('input_video');
+        const previewCanvas = document.getElementById('webcam-preview');
+        const previewCtx = previewCanvas.getContext('2d');
+        const statusDiv = document.getElementById('status');
+        
+        // Expansion Factor (controlled by hands)
+        let expansionFactor = 1.0; 
+        let targetExpansion = 1.0;
+
+        function onResults(results) {
+            statusDiv.innerText = "Tracking Active";
+            
+            // Draw webcam preview
+            previewCanvas.width = videoElement.videoWidth;
+            previewCanvas.height = videoElement.videoHeight;
+            previewCtx.save();
+            previewCtx.clearRect(0, 0, previewCanvas.width, previewCanvas.height);
+            previewCtx.drawImage(results.image, 0, 0, previewCanvas.width, previewCanvas.height);
+            
+            if (results.multiHandLandmarks && results.multiHandLandmarks.length > 0) {
+                drawConnectors(previewCtx, results.multiHandLandmarks[0], HAND_CONNECTIONS, {color: '#00FF00', lineWidth: 5});
+                
+                // Calculate "Tension" / Pinch
+                // Distance between Thumb Tip (4) and Index Tip (8)
+                let totalDist = 0;
+                let handCount = 0;
+
+                for (const landmarks of results.multiHandLandmarks) {
+                    const thumb = landmarks[4];
+                    const index = landmarks[8];
+                    
+                    // Euclidean distance (approximate using simple coords)
+                    const dist = Math.sqrt(
+                        Math.pow(thumb.x - index.x, 2) + 
+                        Math.pow(thumb.y - index.y, 2)
+                    );
+                    totalDist += dist;
+                    handCount++;
+                }
+
+                const avgDist = totalDist / handCount;
+                
+                // Map distance to expansion
+                // Distance usually ranges from 0.02 (closed) to 0.2+ (open)
+                // We want closed = compressed (0.1 scale), open = normal (1.0 scale) or expanded (1.5)
+                
+                const minD = 0.05;
+                const maxD = 0.25;
+                const normalized = (avgDist - minD) / (maxD - minD);
+                const clamped = Math.max(0, Math.min(1, normalized)); // 0 to 1
+                
+                // 0 (Closed) -> 0.2 Scale
+                // 1 (Open) -> 1.5 Scale
+                targetExpansion = 0.2 + (clamped * 1.8);
+            } else {
+                // No hands detected, drift back to normal
+                targetExpansion = 1.0;
+                statusDiv.innerText = "Show hands to control";
+            }
+            previewCtx.restore();
+        }
+
+        const hands = new Hands({locateFile: (file) => {
+            return `https://cdn.jsdelivr.net/npm/@mediapipe/hands/${file}`;
+        }});
+
+        hands.setOptions({
+            maxNumHands: 2,
+            modelComplexity: 1,
+            minDetectionConfidence: 0.5,
+            minTrackingConfidence: 0.5
+        });
+
+        hands.onResults(onResults);
+
+        const cameraUtils = new Camera(videoElement, {
+            onFrame: async () => {
+                await hands.send({image: videoElement});
+            },
+            width: 320,
+            height: 240
+        });
+        cameraUtils.start();
+
+        // --- ANIMATION LOOP ---
+        
+        function animate() {
+            requestAnimationFrame(animate);
+
+            const positions = particles.geometry.attributes.position.array;
+            
+            // Smoothly interpolate expansion factor
+            expansionFactor += (targetExpansion - expansionFactor) * 0.1;
+
+            // Interpolate particles towards target shape positions
+            // And apply the expansion scaling
+            const lerpSpeed = 0.05;
+
+            for (let i = 0; i < PARTICLE_COUNT * 3; i+=3) {
+                const tx = targetPositions[i];
+                const ty = targetPositions[i+1];
+                const tz = targetPositions[i+2];
+
+                // Standard Lerp for position transition
+                positions[i] += (tx - positions[i]) * lerpSpeed;
+                positions[i+1] += (ty - positions[i+1]) * lerpSpeed;
+                positions[i+2] += (tz - positions[i+2]) * lerpSpeed;
+
+                // Apply Expansion dynamically
+                // (This is a visual trick: we scale the rendering, not the data source, 
+                // but for physics feel we modify the actual mesh scale)
+            }
+            
+            particles.geometry.attributes.position.needsUpdate = true;
+
+            // Apply the Hand-Controlled Scale to the whole Group
+            particles.scale.setScalar(expansionFactor);
+
+            // Rotate the whole system slowly
+            particles.rotation.y += 0.002;
+            particles.rotation.x += 0.001;
+
+            renderer.render(scene, camera);
+        }
+
+        // Handle Window Resize
+        window.addEventListener('resize', () => {
+            camera.aspect = window.innerWidth / window.innerHeight;
+            camera.updateProjectionMatrix();
+            renderer.setSize(window.innerWidth, window.innerHeight);
+        });
+
+        animate();
+
+    </script>
+</body>
+</html>
